@@ -1,0 +1,137 @@
+name: Extract NSIS installer payload
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample_url:
+        description: "HTTPS URL to the installer (use a private, short-lived download URL)"
+        required: true
+        type: string
+      expected_sha256:
+        description: "Expected SHA-256 of the exact installer"
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/extract-nsis.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nsis-extraction-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    name: Safely inventory and extract NSIS payload
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+          command -v 7zz || command -v 7z
+
+      - name: Verify extraction tooling
+        if: github.event_name == 'push'
+        run: |
+          (7zz i || 7z i) | head -n 30
+          echo "Tooling smoke test passed. Run this workflow manually with a private HTTPS sample URL and its SHA-256 to extract the real installer."
+
+      - name: Validate inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SAMPLE_URL: ${{ inputs.sample_url }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["SAMPLE_URL"])
+          if u.scheme != "https" or not u.hostname:
+              sys.exit("sample_url must be an HTTPS URL")
+          if not re.fullmatch(r"[0-9a-fA-F]{64}", os.environ["EXPECTED_SHA256"]):
+              sys.exit("expected_sha256 must be exactly 64 hexadecimal characters")
+          PY
+
+      - name: Download and verify installer
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SAMPLE_URL: ${{ inputs.sample_url }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          mkdir -p work/sample work/extracted reports
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            --max-filesize 200000000 "$SAMPLE_URL" -o work/sample/installer.exe
+          ACTUAL="$(sha256sum work/sample/installer.exe | cut -d' ' -f1)"
+          echo "Actual SHA-256: $ACTUAL"
+          test "$ACTUAL" = "$EXPECTED_SHA256" || { echo "SHA-256 mismatch"; exit 1; }
+          file work/sample/installer.exe | tee reports/file-type.txt
+
+      - name: Inspect NSIS archive and enforce extraction bounds
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          SEVENZIP="$(command -v 7zz || command -v 7z)"
+          "$SEVENZIP" l -slt work/sample/installer.exe > reports/archive-listing.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, sys
+          p = Path("reports/archive-listing.txt")
+          text = p.read_text(errors="replace")
+          if "NSIS" not in text.upper() and "Nullsoft" not in text:
+              print("7-Zip did not identify this as an NSIS installer; refusing blind extraction.")
+              sys.exit(2)
+          sizes = [int(x) for x in re.findall(r"^Size = (\d+)$", text, re.M)]
+          files = len(re.findall(r"^Path = ", text, re.M))
+          total = sum(sizes)
+          print(f"Listed entries: {files}; declared uncompressed bytes: {total}")
+          if files > 10000 or total > 2_000_000_000:
+              sys.exit("Archive exceeds extraction safety bounds (10,000 entries / 2 GB).")
+          PY
+          "$SEVENZIP" x -y -mmt=1 -o"work/extracted" work/sample/installer.exe
+
+      - name: Generate extracted-file inventory
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json
+          root = Path("work/extracted")
+          rows = []
+          for p in sorted(root.rglob("*")):
+              if p.is_file():
+                  h = hashlib.sha256()
+                  with p.open("rb") as f:
+                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  rows.append({
+                      "path": p.relative_to(root).as_posix(),
+                      "size": p.stat().st_size,
+                      "sha256": h.hexdigest(),
+                  })
+          Path("reports/extracted-inventory.json").write_text(json.dumps(rows, indent=2))
+          with Path("reports/extracted-inventory.md").open("w") as f:
+              f.write("# Extracted installer payload inventory\n\n")
+              f.write(f"Files: {len(rows)}\n\n| Path | Bytes | SHA-256 |\n|---|---:|---|\n")
+              for r in rows:
+                  f.write(f"| `{r['path']}` | {r['size']} | `{r['sha256']}` |\n")
+          print(f"Inventoried {len(rows)} extracted files.")
+          PY
+
+      - name: Upload extraction evidence
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sky-installer-extraction-evidence
+          path: |
+            reports/
+            work/extracted/
+          if-no-files-found: warn
+          retention-days: 7
