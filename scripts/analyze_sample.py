@@ -68,7 +68,7 @@ def indicators(data: bytes, strings: list[str]) -> dict[str, Any]:
     text = "\n".join(strings).lower()
     result = {
         "go_runtime_markers": any(x in raw for x in
-                                  (b" go build info", b"runtime.main", b"runtime.goexit")),
+                                  (b"go buildinf:", b"runtime.main", b"runtime.goexit")),
         "go_pclntab_marker": any(x in data for x in
                                  (b"\xfb\xff\xff\xff", b"\xfa\xff\xff\xff")),
         "nsis_markers": any(x in raw for x in (b"nullsoftinst", b"nsis")),
