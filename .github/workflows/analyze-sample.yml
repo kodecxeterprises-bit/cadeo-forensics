@@ -39,6 +39,22 @@ jobs:
           mkdir -p reports
           python -m unittest discover -s tests -v
           python scripts/analyze_sample.py --self-test --output-dir reports
+      - name: Validate sample path stays inside the checkout
+        if: inputs.sample_path != ''
+        env:
+          SAMPLE_PATH: ${{ inputs.sample_path }}
+        run: |
+          python - "$SAMPLE_PATH" <<'PY'
+          from pathlib import Path
+          import os
+          import sys
+          root = Path.cwd().resolve()
+          sample = Path(sys.argv[1]).resolve(strict=True)
+          if os.path.commonpath((str(root), str(sample))) != str(root):
+              raise SystemExit("Sample path must stay inside the checked-out repository.")
+          if not sample.is_file():
+              raise SystemExit("Sample path must point to a regular file.")
+          PY
       - name: Analyze supplied sample
         if: inputs.sample_path != ''
         env:
