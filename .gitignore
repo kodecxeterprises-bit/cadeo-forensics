@@ -1,0 +1,10 @@
+# Never commit real executable samples or local report output.
+samples/
+reports/
+*.exe
+*.dll
+*.msi
+*.bin
+__pycache__/
+.pytest_cache/
+.venv/
